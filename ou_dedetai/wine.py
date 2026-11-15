@@ -1,3 +1,4 @@
+import json
 import re
 import tarfile
 from dataclasses import dataclass
@@ -74,11 +75,46 @@ def get_devel_or_stable(version: str) -> str:
         return 'devel'
 
 
+WINE_VERSION_CACHE_PATH = Path(constants.CACHE_DIR) / "wine-versions.json"
+
+
+def _wine_version_output(binary: str) -> str:
+    """Output of `binary --version`, remembered per file.
+
+    Running an AppImage just to print its version takes seconds, and this is done
+    on every launch of Logos. The key includes the file's size and modification
+    time, so a replaced or updated Wine is asked again.
+    """
+    try:
+        stat = os.stat(binary)
+        key = f"{os.path.realpath(binary)}|{stat.st_size}|{stat.st_mtime_ns}"
+    except OSError:
+        key = None
+    cache: dict[str, str] = {}
+    if key:
+        try:
+            cache = json.loads(WINE_VERSION_CACHE_PATH.read_text())
+            if key in cache:
+                return cache[key]
+        except (OSError, ValueError):
+            cache = {}
+    output = subprocess.check_output([binary, "--version"], encoding='utf-8').strip()
+    if key and output:
+        # Forget files that are gone, so the cache doesn't grow with every Wine tried
+        cache = {k: v for k, v in cache.items() if os.path.exists(k.split("|")[0])}
+        cache[key] = output
+        try:
+            WINE_VERSION_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            WINE_VERSION_CACHE_PATH.write_text(json.dumps(cache, indent=4) + "\n")
+        except OSError:
+            logging.debug("Couldn't save the Wine version cache", exc_info=True)
+    return output
+
+
 # FIXME: consider raising exceptions on error
 def get_wine_release(binary: str) -> tuple[Optional[WineRelease], str]:
-    cmd = [binary, "--version"]
     try:
-        version_string = subprocess.check_output(cmd, encoding='utf-8').strip()
+        version_string = _wine_version_output(binary)
         logging.debug(f"Version string: {str(version_string)}")
         branch: Optional[str]
         try:
@@ -133,8 +169,29 @@ def wine_supports_logos_updates(wine_release: Optional[WineRelease]) -> bool:
     return wine_release is not None and wine_release.release == OINOS_WINE_BRANCH
 
 
+def logos_updates_allowed(app: App) -> bool:
+    """Whether user.reg already lists every action in LOGOS_IGNORED_MSI_ACTIONS."""
+    user_reg = Path(app.conf.wine_prefix) / "user.reg"
+    try:
+        section = re.search(
+            r'^\[Software\\\\Wine\\\\MSI\].*?(?=^\[|\Z)',
+            user_reg.read_text(), re.MULTILINE | re.DOTALL | re.IGNORECASE,
+        )
+    except OSError:
+        return False
+    if section is None:
+        return False
+    value = re.search(r'^"IgnoreFailedActions"=(.*)$', section.group(), re.MULTILINE | re.IGNORECASE)
+    if value is None:
+        return False
+    return all(action in value.group(1) for action in LOGOS_IGNORED_MSI_ACTIONS)
+
+
 def allow_logos_updates(app: App, wine_binary: str):
     """Lets Logos's own updates finish under an oinos Wine build."""
+    if logos_updates_allowed(app):
+        # Already set: don't start Wine just to write it again before every launch
+        return
     process = run_wine_during_install(
         app,
         wine_binary,
